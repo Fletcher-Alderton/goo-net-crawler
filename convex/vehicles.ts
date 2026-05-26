@@ -81,6 +81,10 @@ export const upsertMany = mutation({
     const updatedAt = new Date().toISOString();
 
     for (const vehicle of args.vehicles) {
+      if (!vehicle.make?.trim() || !vehicle.model?.trim()) {
+        throw new Error(`Vehicle make/model required for ${vehicle.url}`);
+      }
+
       const canonicalUrl = canonicalizeUrl(vehicle.url);
       const normalizedVehicle = {
         market: vehicle.market ?? "JP",

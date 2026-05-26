@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { ConvexProvider, ConvexReactClient, useAction, useQuery } from "convex/react";
 import { api } from "../../convex/_generated/api";
@@ -74,9 +74,8 @@ function fmtDate(d?: string) {
       })
     : "-";
 }
-function splitMakeModel(title: string) {
-  const p = title.split(" ").filter(Boolean);
-  return { make: p[0] || "-", model: p.slice(1, 3).join(" ") || "-" };
+function sameStrings(a: string[], b: string[]) {
+  return a.length === b.length && a.every((value, index) => value === b[index]);
 }
 function sourcePrefix(source?: string) {
   const normalized = (source || "goonet").toLowerCase().replace(/[^a-z0-9]+/g, "");
@@ -124,11 +123,10 @@ function toView(v: Vehicle, rate: number): ViewVehicle {
     (audPrice == null || resale == null
       ? null
       : Math.round(resale - audPrice * (1 + IMPORT_RATE)));
-  const parts = splitMakeModel(v.title);
   return {
     ...v,
-    make: v.make || parts.make,
-    model: v.model || parts.model,
+    make: v.make || "-",
+    model: v.model || "-",
     audPrice,
     importFees,
     resale,
@@ -162,6 +160,7 @@ function App() {
   const [scrapeMax, setScrapeMax] = useState("5");
   const [scrapeStatus, setScrapeStatus] = useState("");
   const [scraping, setScraping] = useState(false);
+  const [scrapeSeconds, setScrapeSeconds] = useState(0);
   type FacetPage = {
     makes: string[];
     modelsByMake: Record<string, string[]>;
@@ -178,27 +177,13 @@ function App() {
   const [filtersTouched, setFiltersTouched] = useState(false);
   const [allMakes, setAllMakes] = useState<string[]>([]);
   const [modelsByMake, setModelsByMake] = useState<Record<string, string[]>>({});
+  const previousAllModelsRef = useRef<string[]>([]);
   const facets = useQuery(api.vehicles.facets, {
     cursor: facetCursor,
     limit: FACETS_PAGE_SIZE,
   }) as FacetPage | undefined;
-  const allModels = useMemo(
-    () =>
-      [
-        ...new Set(
-          (makes.length ? makes : allMakes).flatMap(
-            (make) => modelsByMake[make] ?? [],
-          ),
-        ),
-      ].sort(),
-    [allMakes.join("|"), makes.join("|"), modelsByMake],
-  );
-  const activeMakes = !filtersInitialized && !filtersTouched
-    ? undefined
-    : makes.length === allMakes.length ? undefined : makes;
-  const activeModels = !filtersInitialized && !filtersTouched
-    ? undefined
-    : models.length === allModels.length ? undefined : models;
+  const activeMakes = filtersTouched ? makes : undefined;
+  const activeModels = filtersTouched ? models : undefined;
   const vehicles = useQuery(api.vehicles.list, {
     limit: 100,
     makes: activeMakes,
@@ -217,8 +202,54 @@ function App() {
     const id = window.setInterval(() => setTick((x) => x + 1), 1000);
     return () => window.clearInterval(id);
   }, []);
+  useEffect(() => {
+    if (!scraping) {
+      setScrapeSeconds(0);
+      return;
+    }
+
+    const id = window.setInterval(
+      () => setScrapeSeconds((seconds) => seconds + 1),
+      1000,
+    );
+    return () => window.clearInterval(id);
+  }, [scraping]);
 
   const all = useMemo(() => raw.map((v) => toView(v, rate)), [raw, rate, tick]);
+  const loadedModelsByMake = useMemo(() => {
+    const next: Record<string, string[]> = {};
+    for (const vehicle of raw) {
+      const make = vehicle.make?.trim();
+      const model = vehicle.model?.trim();
+      if (!make) continue;
+      next[make] ??= [];
+      if (model && !next[make].includes(model)) next[make].push(model);
+    }
+    for (const make of Object.keys(next)) next[make].sort();
+    return next;
+  }, [raw]);
+  const availableModelsByMake = useMemo(() => {
+    const next: Record<string, string[]> = {};
+    for (const make of [...new Set([...Object.keys(modelsByMake), ...Object.keys(loadedModelsByMake)])]) {
+      next[make] = [...new Set([...(modelsByMake[make] ?? []), ...(loadedModelsByMake[make] ?? [])])].sort();
+    }
+    return next;
+  }, [modelsByMake, loadedModelsByMake]);
+  const availableMakes = useMemo(
+    () => [...new Set([...allMakes, ...Object.keys(loadedModelsByMake)])].sort(),
+    [allMakes.join("|"), loadedModelsByMake],
+  );
+  const allModels = useMemo(
+    () =>
+      [
+        ...new Set(
+          (makes.length ? makes : availableMakes).flatMap(
+            (make) => availableModelsByMake[make] ?? [],
+          ),
+        ),
+      ].sort(),
+    [availableMakes.join("|"), makes.join("|"), availableModelsByMake],
+  );
 
   useEffect(() => {
     if (!facets) return;
@@ -249,11 +280,33 @@ function App() {
   }, [facets, facetCursor, loadedFacetCursor]);
 
   useEffect(() => {
-    if (!facetsDone || filtersInitialized || filtersTouched) return;
-    setMakes(allMakes);
-    setModels(allModels);
+    if (filtersTouched || !facetsDone) return;
+
+    setMakes((prev) => (sameStrings(prev, availableMakes) ? prev : availableMakes));
+    setModels((prev) => (sameStrings(prev, allModels) ? prev : allModels));
     setFiltersInitialized(true);
-  }, [facetsDone, filtersInitialized, filtersTouched, allMakes.join("|"), allModels.join("|")]);
+  }, [facetsDone, filtersTouched, availableMakes.join("|"), allModels.join("|")]);
+
+  useEffect(() => {
+    const previousAllModels = previousAllModelsRef.current;
+    previousAllModelsRef.current = allModels;
+
+    if (!filtersInitialized && !filtersTouched) return;
+
+    setModels((prev) => {
+      const visibleModels = new Set(allModels);
+      const hadAllVisibleModels =
+        previousAllModels.length > 0 &&
+        previousAllModels.every((model) => prev.includes(model));
+      const next = hadAllVisibleModels
+        ? allModels
+        : prev.filter((model) => visibleModels.has(model));
+
+      return next.length === prev.length && next.every((model, index) => model === prev[index])
+        ? prev
+        : next;
+    });
+  }, [allModels.join("|"), filtersInitialized, filtersTouched]);
 
   const filtered = useMemo(() => {
     const minP = Number(minPrice) || 0,
@@ -452,11 +505,26 @@ function App() {
                 value={scrapeMax}
                 onChange={(e) => setScrapeMax(e.target.value)}
                 aria-label="Max vehicles"
+                disabled={scraping}
               />
-              <button type="submit" disabled={scraping}>
-                {scraping ? "Scraping" : "Scrape"}
+              <button type="submit" disabled={scraping} aria-busy={scraping}>
+                {scraping ? (
+                  <span className="scrape-button-loading">
+                    <span className="scrape-spinner" aria-hidden="true" />
+                    Scraping
+                  </span>
+                ) : (
+                  "Scrape"
+                )}
               </button>
             </div>
+            {scraping && (
+              <div className="scrape-loading" role="status" aria-live="polite">
+                <span className="scrape-spinner" aria-hidden="true" />
+                <span>Scraper running</span>
+                <span aria-hidden="true">· {scrapeSeconds}s</span>
+              </div>
+            )}
             {scrapeStatus && <p>{scrapeStatus}</p>}
           </form>
           {[
@@ -509,12 +577,12 @@ function App() {
             <div className="filter-title-row">
               <h3>Make:</h3>
               <div>
-                <button type="button" onClick={() => { setFiltersTouched(true); setMakes(allMakes); }}>All</button>
+                <button type="button" onClick={() => { setFiltersTouched(true); setMakes(availableMakes); }}>All</button>
                 <button type="button" onClick={() => { setFiltersTouched(true); setMakes([]); }}>Clear</button>
               </div>
             </div>
             <div className="check-list">
-              {allMakes.map((m) => (
+              {availableMakes.map((m) => (
                 <label className="check-item" key={m}>
                   <input
                     type="checkbox"
@@ -564,7 +632,15 @@ function App() {
                 <div
                   className="card"
                   key={v._id}
+                  role="button"
+                  tabIndex={0}
                   onClick={() => setSelected(v)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      setSelected(v);
+                    }
+                  }}
                 >
                   {v.images?.[0] ? (
                     <img
@@ -619,7 +695,11 @@ function App() {
           <div className="modal">
             <div className="modal-header">
               <h2>Auction Details</h2>
-              <button className="modal-close" onClick={() => setSelected(null)}>
+              <button
+                className="modal-close"
+                onClick={() => setSelected(null)}
+                aria-label="Close auction details"
+              >
                 ✕
               </button>
             </div>

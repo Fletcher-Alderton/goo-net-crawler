@@ -62,20 +62,33 @@ export const vehicles = action({
           persist: false,
         });
 
+    const records = result.records.map((record) => ({
+      ...record,
+      make: record.make?.trim() || brand,
+      model: record.model?.trim() || model,
+    }));
+
+    const missingMakeModel = records.find((record) => !record.make?.trim() || !record.model?.trim());
+    if (missingMakeModel) {
+      throw new Error(`Scraper returned vehicle without make/model: ${missingMakeModel.url}`);
+    }
+
     const secret = process.env.CONVEX_INGEST_SECRET;
     if (!secret) throw new Error("CONVEX_INGEST_SECRET required");
 
     const upsert = await ctx.runMutation(upsertMany, {
       secret,
-      vehicles: result.records,
+      vehicles: records,
     });
 
     return {
       ...result,
       upserted: upsert.upserted,
-      records: result.records.map((record) => ({
+      records: records.map((record) => ({
         url: record.url,
         title: record.title,
+        make: record.make,
+        model: record.model,
         price: record.price,
         source: record.source ?? args.source,
       })),
