@@ -53,20 +53,35 @@ type VehicleListRow = {
   _creationTime: number;
   make?: string | null;
   model?: string | null;
+  source?: string | null;
 };
 
 function dedupeVehiclesById<T extends { _id: string }>(rows: T[]): T[] {
   return [...new Map(rows.map((vehicle) => [vehicle._id, vehicle])).values()];
 }
 
+function normalizeSource(source?: string | null) {
+  return (source ?? "goo-net").toLowerCase().replace(/[^a-z0-9]+/g, "");
+}
+
+function sourceAliases(source?: string) {
+  const normalized = normalizeSource(source);
+  if (normalized === "goonet") return ["goo-net", "goonet"];
+  if (normalized === "autotrader") return ["autotrader"];
+  return source ? [source] : [];
+}
+
 function applyIntersectionFilters(
   rows: VehicleListRow[],
   makes: string[],
   models: string[],
+  source?: string,
 ): VehicleListRow[] {
+  const normalizedSource = source ? normalizeSource(source) : undefined;
   return rows
     .filter((vehicle) => makes.length === 0 || (vehicle.make && makes.includes(vehicle.make)))
-    .filter((vehicle) => models.length === 0 || (vehicle.model && models.includes(vehicle.model)));
+    .filter((vehicle) => models.length === 0 || (vehicle.model && models.includes(vehicle.model)))
+    .filter((vehicle) => !normalizedSource || normalizeSource(vehicle.source) === normalizedSource);
 }
 export const upsertMany = mutation({
   args: {
@@ -117,6 +132,7 @@ export const list = query({
     limit: v.optional(v.number()),
     makes: v.optional(v.array(v.string())),
     models: v.optional(v.array(v.string())),
+    source: v.optional(v.string()),
   },
   handler: async (ctx, args) => {
     const limit = args.limit ?? 50;
@@ -130,7 +146,19 @@ export const list = query({
     }
 
     if (makes.length === 0 && models.length === 0) {
-      return await ctx.db.query("vehicles").order("desc").take(limit);
+      const rows = args.source
+        ? (
+            await Promise.all(
+              sourceAliases(args.source).map((source) =>
+                ctx.db
+                  .query("vehicles")
+                  .withIndex("by_source_url", (q) => q.eq("source", source))
+                  .take(limit),
+              ),
+            )
+          ).flat()
+        : await ctx.db.query("vehicles").order("desc").take(limit);
+      return dedupeVehiclesById(rows).sort((a, b) => b._creationTime - a._creationTime).slice(0, limit);
     }
 
     const rows: VehicleListRow[] =
@@ -158,7 +186,7 @@ export const list = query({
             )) as VehicleListRow[][]).flat();
 
     const deduped = dedupeVehiclesById(rows);
-    const filtered = applyIntersectionFilters(deduped, makes, models);
+    const filtered = applyIntersectionFilters(deduped, makes, models, args.source);
 
     return filtered
       .sort((a, b) => b._creationTime - a._creationTime)

@@ -77,11 +77,20 @@ function fmtDate(d?: string) {
 function sameStrings(a: string[], b: string[]) {
   return a.length === b.length && a.every((value, index) => value === b[index]);
 }
+function normalizedSource(source?: string) {
+  return (source || "goo-net").toLowerCase().replace(/[^a-z0-9]+/g, "");
+}
 function sourcePrefix(source?: string) {
-  const normalized = (source || "goonet").toLowerCase().replace(/[^a-z0-9]+/g, "");
+  const normalized = normalizedSource(source);
   if (normalized.includes("autotrader")) return "AUTOTRADER";
   if (normalized.includes("goo")) return "GOONET";
   return normalized.toUpperCase() || "SOURCE";
+}
+function isSource(v: Vehicle, source: "goonet" | "autotrader") {
+  const normalized = normalizedSource(v.source);
+  return source === "autotrader"
+    ? normalized.includes("autotrader")
+    : normalized.includes("goo");
 }
 function userError(err: unknown) {
   const message = err instanceof Error ? err.message : String(err);
@@ -174,7 +183,8 @@ function App() {
   const [loadedFacetCursor, setLoadedFacetCursor] = useState<string | null>(null);
   const [facetsDone, setFacetsDone] = useState(false);
   const [filtersInitialized, setFiltersInitialized] = useState(false);
-  const [filtersTouched, setFiltersTouched] = useState(false);
+  const [makeFilterTouched, setMakeFilterTouched] = useState(false);
+  const [modelFilterTouched, setModelFilterTouched] = useState(false);
   const [allMakes, setAllMakes] = useState<string[]>([]);
   const [modelsByMake, setModelsByMake] = useState<Record<string, string[]>>({});
   const previousAllModelsRef = useRef<string[]>([]);
@@ -182,15 +192,16 @@ function App() {
     cursor: facetCursor,
     limit: FACETS_PAGE_SIZE,
   }) as FacetPage | undefined;
-  const activeMakes = filtersTouched ? makes : undefined;
-  const activeModels = filtersTouched ? models : undefined;
-  const vehicles = useQuery(api.vehicles.list, {
-    limit: 100,
-    makes: activeMakes,
-    models: activeModels,
+  const goonetVehicles = useQuery(api.vehicles.list, {
+    limit: 250,
+    source: "goo-net",
   }) as Vehicle[] | undefined;
-  const loading = vehicles === undefined;
-  const raw = vehicles ?? [];
+  const autotraderVehicles = useQuery(api.vehicles.list, {
+    limit: 250,
+    source: "autotrader",
+  }) as Vehicle[] | undefined;
+  const loading = goonetVehicles === undefined || autotraderVehicles === undefined;
+  const raw = [...(goonetVehicles ?? []), ...(autotraderVehicles ?? [])];
 
   useEffect(() => {
     getJpyAudRate().then((c) => {
@@ -280,18 +291,18 @@ function App() {
   }, [facets, facetCursor, loadedFacetCursor]);
 
   useEffect(() => {
-    if (filtersTouched || !facetsDone) return;
+    if (makeFilterTouched || modelFilterTouched || !facetsDone) return;
 
     setMakes((prev) => (sameStrings(prev, availableMakes) ? prev : availableMakes));
     setModels((prev) => (sameStrings(prev, allModels) ? prev : allModels));
     setFiltersInitialized(true);
-  }, [facetsDone, filtersTouched, availableMakes.join("|"), allModels.join("|")]);
+  }, [facetsDone, makeFilterTouched, modelFilterTouched, availableMakes.join("|"), allModels.join("|")]);
 
   useEffect(() => {
     const previousAllModels = previousAllModelsRef.current;
     previousAllModelsRef.current = allModels;
 
-    if (!filtersInitialized && !filtersTouched) return;
+    if (!filtersInitialized && !makeFilterTouched && !modelFilterTouched) return;
 
     setModels((prev) => {
       const visibleModels = new Set(allModels);
@@ -306,7 +317,7 @@ function App() {
         ? prev
         : next;
     });
-  }, [allModels.join("|"), filtersInitialized, filtersTouched]);
+  }, [allModels.join("|"), filtersInitialized, makeFilterTouched, modelFilterTouched]);
 
   const filtered = useMemo(() => {
     const minP = Number(minPrice) || 0,
@@ -319,6 +330,18 @@ function App() {
         return false;
       if (v.profit != null && v.profit < minPr) return false;
       if (v.mileage != null && v.mileage > maxK) return false;
+      if (makeFilterTouched) {
+        if (makes.length === 0) return false;
+        const makeKey = v.make.toLowerCase();
+        const selectedMakes = makes.map((make) => make.toLowerCase());
+        if (!selectedMakes.includes(makeKey)) return false;
+      }
+      if (modelFilterTouched) {
+        if (models.length === 0) return false;
+        const modelKey = v.model.toLowerCase();
+        const selectedModels = models.map((model) => model.toLowerCase());
+        if (!selectedModels.includes(modelKey)) return false;
+      }
 
       const t = v.transmission.toLowerCase();
       const isAuto = /(at|cvt|auto)/.test(t);
@@ -358,12 +381,28 @@ function App() {
     search,
     makes,
     models,
+    makeFilterTouched,
+    modelFilterTouched,
     trans,
     sort,
   ]);
 
-  const toggle = (arr: string[], set: (v: string[]) => void, value: string) => {
-    setFiltersTouched(true);
+  const goonetFiltered = useMemo(
+    () => filtered.filter((vehicle) => isSource(vehicle, "goonet")),
+    [filtered],
+  );
+  const autotraderFiltered = useMemo(
+    () => filtered.filter((vehicle) => isSource(vehicle, "autotrader")),
+    [filtered],
+  );
+
+  const toggle = (
+    arr: string[],
+    set: (v: string[]) => void,
+    value: string,
+    touch?: () => void,
+  ) => {
+    touch?.();
     set(arr.includes(value) ? arr.filter((x) => x !== value) : [...arr, value]);
   };
   const submitBid = () => {
@@ -373,6 +412,52 @@ function App() {
       `Bid of ${fmtAUD(n)} AUD submitted!\n\nNote: This is a demo - no real bid was placed.`,
     );
     setBid("");
+  };
+
+  const renderVehicleCards = (items: ViewVehicle[], emptyText: string) => {
+    if (loading) return <div className="loading">Loading vehicle listings...</div>;
+    if (!items.length) return <div className="no-results">{emptyText}</div>;
+
+    return items.map((v) => (
+      <div
+        className="card"
+        key={v._id}
+        role="button"
+        tabIndex={0}
+        onClick={() => setSelected(v)}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            setSelected(v);
+          }
+        }}
+      >
+        {v.images?.[0] ? (
+          <img className="card-img" src={v.images[0]} alt="" loading="lazy" />
+        ) : (
+          <div className="card-img-placeholder">No Image</div>
+        )}
+        <div className="card-body">
+          <div className="card-name">{v.title}</div>
+          <div className="card-make">
+            {v.make} {v.model}
+          </div>
+          <div className="card-rows">
+            <Row l="Auction Number:" v={v.auctionNo} />
+            <Row l="Current Auction Price:" v={fmtAUD(v.audPrice)} />
+            <Row
+              l="Estimated Profit at Price:"
+              v={fmtAUD(v.profit)}
+              cls={(v.profit ?? 0) >= 0 ? "profit-val" : "profit-neg"}
+            />
+            <Row l="Auction Time Remaining:" v={countdown(v.auctionEndTime)} />
+            <Row l="Last Bid:" v={timeAgo(v.lastBidAt)} />
+            <Row l="Odometer:" v={fmtKm(v.mileage)} />
+            <Row l="Build Date:" v={v.buildDate ?? (v.year ? `${v.year}/01` : "-")} />
+          </div>
+        </div>
+      </div>
+    ));
   };
 
   const runScrape = async (event: React.FormEvent) => {
@@ -577,8 +662,8 @@ function App() {
             <div className="filter-title-row">
               <h3>Make:</h3>
               <div>
-                <button type="button" onClick={() => { setFiltersTouched(true); setMakes(availableMakes); }}>All</button>
-                <button type="button" onClick={() => { setFiltersTouched(true); setMakes([]); }}>Clear</button>
+                <button type="button" onClick={() => { setMakeFilterTouched(false); setMakes(availableMakes); }}>All</button>
+                <button type="button" onClick={() => { setMakeFilterTouched(true); setMakes([]); }}>Clear</button>
               </div>
             </div>
             <div className="check-list">
@@ -587,7 +672,7 @@ function App() {
                   <input
                     type="checkbox"
                     checked={makes.includes(m)}
-                    onChange={() => toggle(makes, setMakes, m)}
+                    onChange={() => toggle(makes, setMakes, m, () => setMakeFilterTouched(true))}
                   />{" "}
                   {m}
                 </label>
@@ -598,8 +683,8 @@ function App() {
             <div className="filter-title-row">
               <h3>Model</h3>
               <div>
-                <button type="button" onClick={() => { setFiltersTouched(true); setModels(allModels); }}>All</button>
-                <button type="button" onClick={() => { setFiltersTouched(true); setModels([]); }}>Clear</button>
+                <button type="button" onClick={() => { setModelFilterTouched(false); setModels(allModels); }}>All</button>
+                <button type="button" onClick={() => { setModelFilterTouched(true); setModels([]); }}>Clear</button>
               </div>
             </div>
             <div className="check-list">
@@ -608,7 +693,7 @@ function App() {
                   <input
                     type="checkbox"
                     checked={models.includes(m)}
-                    onChange={() => toggle(models, setModels, m)}
+                    onChange={() => toggle(models, setModels, m, () => setModelFilterTouched(true))}
                   />{" "}
                   {m}
                 </label>
@@ -617,71 +702,33 @@ function App() {
           </div>
         </aside>
         <main>
-          <div className="grid-header">
-            <span className="count">
-              {loading
-                ? "Loading..."
-                : `${filtered.length} listing${filtered.length !== 1 ? "s" : ""}`}
-            </span>
-          </div>
-          <div className="grid">
-            {loading ? (
-              <div className="loading">Loading vehicle listings...</div>
-            ) : filtered.length ? (
-              filtered.map((v) => (
-                <div
-                  className="card"
-                  key={v._id}
-                  role="button"
-                  tabIndex={0}
-                  onClick={() => setSelected(v)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" || e.key === " ") {
-                      e.preventDefault();
-                      setSelected(v);
-                    }
-                  }}
-                >
-                  {v.images?.[0] ? (
-                    <img
-                      className="card-img"
-                      src={v.images[0]}
-                      alt=""
-                      loading="lazy"
-                    />
-                  ) : (
-                    <div className="card-img-placeholder">No Image</div>
-                  )}
-                  <div className="card-body">
-                    <div className="card-name">{v.title}</div>
-                    <div className="card-make">
-                      {v.make} {v.model}
-                    </div>
-                    <div className="card-rows">
-                      <Row l="Auction Number:" v={v.auctionNo} />
-                      <Row l="Current Auction Price:" v={fmtAUD(v.audPrice)} />
-                      <Row
-                        l="Estimated Profit at Price:"
-                        v={fmtAUD(v.profit)}
-                        cls={(v.profit ?? 0) >= 0 ? "profit-val" : "profit-neg"}
-                      />
-                      <Row
-                        l="Auction Time Remaining:"
-                        v={countdown(v.auctionEndTime)}
-                      />
-                      <Row l="Last Bid:" v={timeAgo(v.lastBidAt)} />
-                      <Row l="Odometer:" v={fmtKm(v.mileage)} />
-                      <Row
-                        l="Build Date:"
-                        v={v.buildDate ?? (v.year ? `${v.year}/01` : "-")}
-                      />
-                    </div>
-                  </div>
-                </div>
-              ))
-            ) : (
-              <div className="no-results">No listings match your filters.</div>
-            )}
+          <div className="split-view">
+            <section className="source-panel">
+              <div className="grid-header">
+                <h2>Goo-net</h2>
+                <span className="count">
+                  {loading
+                    ? "Loading..."
+                    : `${goonetFiltered.length} listing${goonetFiltered.length !== 1 ? "s" : ""}`}
+                </span>
+              </div>
+              <div className="grid source-grid">
+                {renderVehicleCards(goonetFiltered, "No Goo-net listings match your filters.")}
+              </div>
+            </section>
+            <section className="source-panel">
+              <div className="grid-header">
+                <h2>Autotrader</h2>
+                <span className="count">
+                  {loading
+                    ? "Loading..."
+                    : `${autotraderFiltered.length} listing${autotraderFiltered.length !== 1 ? "s" : ""}`}
+                </span>
+              </div>
+              <div className="grid source-grid">
+                {renderVehicleCards(autotraderFiltered, "No Autotrader listings match your filters.")}
+              </div>
+            </section>
           </div>
         </main>
       </div>
